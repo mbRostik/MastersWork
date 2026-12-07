@@ -1,10 +1,7 @@
 using MassTransit;
 using MessageBus.Messages.Events.IdentityServerService;
-using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.IdentityModel.JsonWebTokens;
-using Microsoft.IdentityModel.Tokens;
 using Posts.Application.Contracts.Interfaces;
 using Posts.Application.UseCases.Consumers;
 using Posts.Application.UseCases.Handlers.Creation;
@@ -12,6 +9,7 @@ using Posts.Application.UseCases.Queries;
 using Posts.Infrastructure.Data;
 using Posts.Infrastructure.Services;
 using Posts.Infrastructure.Services.grpcServices;
+using Posts.WebApi.Controllers;
 using RabbitMQ.Client;
 using Serilog;
 using Serilog.Sinks.Elasticsearch;
@@ -44,7 +42,11 @@ public class Program
         //        listenOptions.Protocols = HttpProtocols.Http2;
         //    });
         //});
-        builder.Services.AddHttpClient();
+        builder.Services.AddHttpClient(PostCreatedHandler.CategoryClient, client =>
+        {
+            client.BaseAddress = new Uri(builder.Configuration["POST_CATEGORY_SERVICE_URL"] ?? "http://127.0.0.1:8000");
+            client.Timeout = TimeSpan.FromSeconds(5);
+        });
         builder.Host.UseSerilog((context, configuration) =>
         {
             configuration.Enrich.FromLogContext()
@@ -78,13 +80,20 @@ public class Program
         builder.Services.AddMassTransit(x =>
         {
             x.AddConsumer<UserCreation_Consumer>();
+            x.AddEntityFrameworkOutbox<PostDbContext>(outbox =>
+            {
+                outbox.UseSqlServer();
+                outbox.UseBusOutbox();
+            });
 
             x.UsingRabbitMq((context, cfg) =>
             {
                 cfg.Host("localhost", "/", h =>
                 {
-                    h.Username("guest");
-                    h.Password("guest");
+                    h.Username(builder.Configuration["RABBITMQ_USER"]
+                        ?? throw new InvalidOperationException("Configure RABBITMQ_USER."));
+                    h.Password(builder.Configuration["RABBITMQ_PASSWORD"]
+                        ?? throw new InvalidOperationException("Configure RABBITMQ_PASSWORD."));
                 });
 
                 cfg.Publish<IUserCreate_SendEvent_From_PostWebApi>(p => p.ExchangeType = ExchangeType.Fanout);
@@ -98,32 +107,7 @@ public class Program
             });
         });
 
-        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-            .AddJwtBearer(options =>
-            {
-                options.TokenValidationParameters.ValidateIssuer = false;
-                options.TokenValidationParameters.ValidateAudience = false;
-                options.TokenValidationParameters.ValidateLifetime = false;
-                options.TokenValidationParameters.RequireExpirationTime = false;
-                options.TokenValidationParameters.RequireSignedTokens = false;
-                options.TokenValidationParameters.RequireAudience = false;
-                options.TokenValidationParameters.ValidateActor = false;
-                options.TokenValidationParameters.ValidateIssuerSigningKey = false;
-
-                options.TokenValidationParameters.SignatureValidator = delegate (string token, TokenValidationParameters parameters)
-                {
-                    var jwtHandler = new JsonWebTokenHandler();
-                    var jsonToken = jwtHandler.ReadJsonWebToken(token);
-                    return jsonToken;
-                };
-                options.TokenValidationParameters.IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes("TempData"));
-                var jwtBearerSettings = builder.Configuration.GetSection("JwtBearer");
-
-                options.Authority = jwtBearerSettings["Authority"];
-
-                options.Audience = "Posts.WebApi";
-
-            });
+        // HTTP authentication is disabled for the requested prototype workflow.
         var app = builder.Build();
 
         if (app.Environment.IsDevelopment())
@@ -138,8 +122,6 @@ public class Program
             context.Database.Migrate();
         }
         app.UseRouting();
-        app.UseAuthentication();
-        app.UseAuthorization();
         app.UseEndpoints(endpoints =>
         {
             endpoints.MapGrpcService<grpcUserPosts_Service>();

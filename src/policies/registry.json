@@ -1,0 +1,120 @@
+{
+  "active": "2549763821479920137520235331096210743913069652323474536116390763881860273065",
+  "policies": {
+    "2549763821479920137520235331096210743913069652323474536116390763881860273065": {
+      "name": "P1",
+      "status": "active",
+      "parameters": {
+        "weightSentiment": 0,
+        "weightSafety": 100,
+        "weightQuality": 0,
+        "scoreThreshold": 700000,
+        "toxicityLimit": 5000,
+        "spamLimit": 5000,
+        "modelDigest": "92085416949831256958473439818456615854834684010481988945879671543502796446",
+        "evidenceDigest": "411465730437240240238841585466745139448506358658010964712605492467217969095",
+        "version": 1
+      },
+      "models": {
+        "policies/models/spam.joblib": "9660d8596b1a0f70bc582bd64ee57276af51105cb601915593081bd49791db74",
+        "policies/models/uk-toxicity.joblib": "e07b76c30b2c2ce0b7bea5d309a25264df0573132a0458a1cddf8c0199e65562",
+        "models/quality/config.json": "5db066b8902a9827a82f990a62a12a89ad5af355fd6ad4e7bbbac8ed8a695e22",
+        "models/quality/model.safetensors": "a87af082df9f0f360dd2bcd845ff81c023d2b0414510c34bc2b2fe7c07b33bcf",
+        "models/quality/tokenizer.json": "7b62d797c95d1563d3467f48daad0eca3e150f2d587e7e687b557c9ef1b25473",
+        "models/quality/tokenizer_config.json": "4903bcd294e8ff8b840eb9c21909d2f910b466d250ac6e298a7438a7da63ef0d",
+        "models/sentiment/config.json": "73c79e4e9459ebe1947820ed4dc1d4d2c1198eeb6d7b2632256c12388b7b400d",
+        "models/sentiment/model.safetensors": "b76aec2c22f61fafc1cdd84ebdedd223279da27d0c12a22993f9d0371d28d048",
+        "models/sentiment/tokenizer.json": "7b62d797c95d1563d3467f48daad0eca3e150f2d587e7e687b557c9ef1b25473",
+        "models/sentiment/tokenizer_config.json": "25a8a03e73e87446f09459f98a06e960c5b6fc92e3ba3dc66ee0c540e4781d47",
+        "models/toxicity/config.json": "e12d57e0b2725a30c5c50efb11c7541c7339616367929da335dc5cdebe85e6d9",
+        "models/toxicity/model.safetensors": "f3d12b2a4947c24edad8ba9dd86452171226414a10fd2fa8bf67209c9f60c298",
+        "models/toxicity/tokenizer.json": "07d1d2c813264a602562acb9016b3c0f3c87ad3dd15e06c8914409e4a6cd287f",
+        "models/toxicity/tokenizer_config.json": "ad3dbfc8583907bc070fdba0afdc8f7c0dcdd933c02f233c545ad165c6ea881f"
+      },
+      "evidence": {
+        "admission_groups": [
+          {
+            "task": "english_spam",
+            "n": 448,
+            "tn": 172,
+            "fp": 31,
+            "fn": 15,
+            "tp": 230,
+            "accuracy": 0.8973214285714286,
+            "precision": 0.8812260536398467,
+            "recall": 0.9387755102040817,
+            "f1": 0.9090909090909091,
+            "mcc": 0.7935039617113017,
+            "mcc_ci95": [
+              0.7362944193046279,
+              0.8477124889034836
+            ],
+            "f1_ci95": [
+              0.8817624496304437,
+              0.9336156452713567
+            ],
+            "bootstrap": 5000
+          },
+          {
+            "task": "ukrainian_toxicity",
+            "n": 1000,
+            "tn": 412,
+            "fp": 88,
+            "fn": 82,
+            "tp": 418,
+            "accuracy": 0.83,
+            "precision": 0.8260869565217391,
+            "recall": 0.836,
+            "f1": 0.831013916500994,
+            "mcc": 0.660047525132776,
+            "mcc_ci95": [
+              0.6111088029560531,
+              0.7060164857542734
+            ],
+            "f1_ci95": [
+              0.8054458596160509,
+              0.8551730840119299
+            ],
+            "bootstrap": 5000
+          }
+        ],
+        "scope": "EN spam and EN/UK toxicity; UK spam is unsupported; sentiment and CoLA are diagnostic only",
+        "report_sha256": "5c317f506e135138010754bf531c2a6a1cb7ae86b526ed0f8f7594c12f77fb60"
+      }
+    },
+    "20994292135465980158185682114149854801906376627522865351082257797553503039322": {
+      "name": "P0",
+      "status": "research",
+      "parameters": {
+        "weightSentiment": 30,
+        "weightSafety": 40,
+        "weightQuality": 30,
+        "scoreThreshold": 700000,
+        "toxicityLimit": 5000,
+        "spamLimit": 10000,
+        "modelDigest": "92085416949831256958473439818456615854834684010481988945879671543502796446",
+        "evidenceDigest": "6092040879125199742261133495632135939342874537058083895531955456549167986",
+        "version": 0
+      },
+      "models": {
+        "policies/models/spam.joblib": "9660d8596b1a0f70bc582bd64ee57276af51105cb601915593081bd49791db74",
+        "policies/models/uk-toxicity.joblib": "e07b76c30b2c2ce0b7bea5d309a25264df0573132a0458a1cddf8c0199e65562",
+        "models/quality/config.json": "5db066b8902a9827a82f990a62a12a89ad5af355fd6ad4e7bbbac8ed8a695e22",
+        "models/quality/model.safetensors": "a87af082df9f0f360dd2bcd845ff81c023d2b0414510c34bc2b2fe7c07b33bcf",
+        "models/quality/tokenizer.json": "7b62d797c95d1563d3467f48daad0eca3e150f2d587e7e687b557c9ef1b25473",
+        "models/quality/tokenizer_config.json": "4903bcd294e8ff8b840eb9c21909d2f910b466d250ac6e298a7438a7da63ef0d",
+        "models/sentiment/config.json": "73c79e4e9459ebe1947820ed4dc1d4d2c1198eeb6d7b2632256c12388b7b400d",
+        "models/sentiment/model.safetensors": "b76aec2c22f61fafc1cdd84ebdedd223279da27d0c12a22993f9d0371d28d048",
+        "models/sentiment/tokenizer.json": "7b62d797c95d1563d3467f48daad0eca3e150f2d587e7e687b557c9ef1b25473",
+        "models/sentiment/tokenizer_config.json": "25a8a03e73e87446f09459f98a06e960c5b6fc92e3ba3dc66ee0c540e4781d47",
+        "models/toxicity/config.json": "e12d57e0b2725a30c5c50efb11c7541c7339616367929da335dc5cdebe85e6d9",
+        "models/toxicity/model.safetensors": "f3d12b2a4947c24edad8ba9dd86452171226414a10fd2fa8bf67209c9f60c298",
+        "models/toxicity/tokenizer.json": "07d1d2c813264a602562acb9016b3c0f3c87ad3dd15e06c8914409e4a6cd287f",
+        "models/toxicity/tokenizer_config.json": "ad3dbfc8583907bc070fdba0afdc8f7c0dcdd933c02f233c545ad165c6ea881f"
+      },
+      "evidence": {
+        "historical": true
+      }
+    }
+  }
+}

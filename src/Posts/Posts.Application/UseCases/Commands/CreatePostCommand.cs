@@ -9,5 +9,5 @@ using System.Threading.Tasks;
 
 namespace Posts.Application.UseCases.Commands
 {
-    public record CreatePostCommand(CreatePostDTO model) : IRequest<bool>;
+    public record CreatePostCommand(CreatePostDTO model, bool SkipCategoryPrediction = false) : IRequest<bool>;
 }

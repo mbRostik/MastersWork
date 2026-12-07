@@ -2,250 +2,342 @@ import asyncio
 import json
 import logging
 import os
-import torch
-import warnings
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
+import ssl
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
+from time import perf_counter
+from typing import TypedDict
+
 import aio_pika
-from transformers import AutoTokenizer, AutoModelForSequenceClassification, pipeline
-from datetime import datetime
-from typing import TypedDict, Optional, Dict, Any
-from langgraph.graph import StateGraph, START, END
+from aio_pika.exceptions import AMQPError
+import httpx
+import torch
+from fastapi import FastAPI, HTTPException, Request
+from langgraph.graph import END, START, StateGraph
+from transformers import AutoModelForSequenceClassification, AutoTokenizer, pipeline
 
-# Suppress minor huggingface warnings for cleaner output
-warnings.filterwarnings('ignore')
+from launch_trust_system import rabbitmq_connection_options
+from policy_registry import get_policy, check_model_files
+from lightweight_nlp import LightweightModels
+from reputation_zkp import check_prover, generate_proof, is_commitment, close_worker
 
-# Setup logging
 logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("TrustSystem.Agents")
 
-# --- CONFIGURATION ---
-RABBITMQ_URL = "amqp://guest:guest@localhost//"
 EXCHANGE_NAME = "Posts.Application.UseCases.Handlers.Creation:IPostCreated_PublishEvent_From_PostWebApi"
 QUEUE_NAME = "python_post_subscriber_queue"
+POST_SERVICE_URL = os.getenv("POST_SERVICE_URL", "https://localhost:7028").rstrip("/")
+BASE_PATH = Path(os.getenv("NLP_MODELS_PATH", str(Path(__file__).resolve().parent / "models")))
 
-BASE_PATH = r"D:\OverComeItBunchOfProjects\Personal\master\development\trust_system\models"
+METRIC_SCALE = 10_000
+COMPOSITE_SCALE = 100 * METRIC_SCALE
 
-# --- AI ANALYZER CLASS ---
+
 class TextAnalyzer:
     def __init__(self):
-        self.device = 0 if torch.cuda.is_available() else -1
-        device_name = "GPU" if self.device == 0 else "CPU"
-        logger.info(f"Loading AI weights locally on {device_name}...")
+        self.policy = get_policy()
+        check_model_files(self.policy)
+        self.lightweight = LightweightModels()
+        device = 0 if torch.cuda.is_available() else -1
+        self.sentiment_pipe = self._load("sentiment", device)
+        self.toxicity_pipe = self._load("toxicity", device)
+        self.quality_pipe = self._load("quality", device)
 
-        sent_dir = os.path.join(BASE_PATH, "sentiment")
-        self.sentiment_pipe = pipeline("sentiment-analysis", 
-                                       model=AutoModelForSequenceClassification.from_pretrained(sent_dir), 
-                                       tokenizer=AutoTokenizer.from_pretrained("cardiffnlp/twitter-roberta-base-sentiment-latest"), 
-                                       device=self.device)
-
-        tox_dir = os.path.join(BASE_PATH, "toxicity")
-        self.toxicity_pipe = pipeline("text-classification", 
-                                      model=AutoModelForSequenceClassification.from_pretrained(tox_dir), 
-                                      tokenizer=AutoTokenizer.from_pretrained("unitary/toxic-bert"), 
-                                      device=self.device)
-
-        qual_dir = os.path.join(BASE_PATH, "quality")
-        self.quality_pipe = pipeline("text-classification", 
-                                     model=AutoModelForSequenceClassification.from_pretrained(qual_dir), 
-                                     tokenizer=AutoTokenizer.from_pretrained("textattack/roberta-base-CoLA"), 
-                                     device=self.device)
-        
-        logger.info("✅ All AI Models loaded successfully!")
+    @staticmethod
+    def _load(name, device):
+        directory = BASE_PATH / name
+        logger.info("Loading NLP model: %s", name)
+        model = AutoModelForSequenceClassification.from_pretrained(directory, local_files_only=True)
+        tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True)
+        position_limit = model.config.max_position_embeddings
+        if model.config.model_type in ("roberta", "xlm-roberta"):
+            position_limit -= model.config.pad_token_id + 1
+        tokenizer.model_max_length = min(tokenizer.model_max_length, position_limit)
+        return pipeline(
+            "text-classification",
+            model=model,
+            tokenizer=tokenizer,
+            device=device,
+            max_length=tokenizer.model_max_length,
+            truncation=True,
+        )
 
     def analyze(self, text):
-        if not isinstance(text, str) or not text.strip():
+        if not text.strip():
             return {"sentiment_score": 0.5, "toxicity_score": 0.0, "overall_quality": 0.0}
 
-        sent_res = self.sentiment_pipe(text)[0]
-        sentiment_score = sent_res['score'] if sent_res['label'].lower() == 'positive' else (1.0 - sent_res['score'] if sent_res['label'].lower() == 'negative' else 0.5)
-
-        tox_res = self.toxicity_pipe(text)[0]
-        toxicity_score = tox_res['score'] if tox_res['label'].lower() == 'toxic' else 1.0 - tox_res['score']
-
-        qual_res = self.quality_pipe(text)[0]
-        quality_score = qual_res['score'] if qual_res['label'] == 'LABEL_1' else 1.0 - qual_res['score']
-
+        sentiment = self.sentiment_pipe(text, top_k=None, truncation=True, function_to_apply="softmax")
+        probabilities = {item["label"].lower(): item["score"] for item in sentiment}
+        sentiment_score = probabilities["positive"] + 0.5 * probabilities["neutral"]
+        legacy = int(get_policy()["parameters"]["version"]) == 0
+        if legacy:
+            label = max(probabilities, key=probabilities.get)
+            sentiment_score = {"positive": probabilities[label], "negative": 1-probabilities[label]}.get(label,0.5)
+        light = self.lightweight.analyze(text)
+        toxicity = self.toxicity_pipe(text, top_k=None, truncation=True, function_to_apply="sigmoid")
+        quality = self.quality_pipe(text, top_k=None, truncation=True, function_to_apply="softmax")
         return {
-            "sentiment_score": round(float(sentiment_score), 4),
-            "toxicity_score": round(float(toxicity_score), 4),
-            "overall_quality": round(float(quality_score), 4)
+            "sentiment_score": sentiment_score,
+            "toxicity_score": light["uk_toxicity"] if light["language"] == "uk" and not legacy else next(item["score"] for item in toxicity if item["label"].lower() == "toxic"),
+            "overall_quality": next(item["score"] for item in quality if item["label"] == "LABEL_1"),
+            "spam_score": 0.0 if legacy else light["spam_score"],
         }
 
-analyzer = TextAnalyzer()
 
 
-# Крок 1: Проєктування Стану (State)
-class AgentState(TypedDict):
+class AgentState(TypedDict, total=False):
     post_text: str
     commitment: str
-    nlp_results: Optional[Dict[str, float]]
-    final_score: Optional[float]
+    post_witness: dict | None
+    policy: dict
+    analyzer: TextAnalyzer
+    nlp_results: dict
+    metric_units: dict
+    final_score: float
     is_approved: bool
-    zkp_payload: Optional[Dict[str, Any]]
-    analytics_payload: Optional[Dict[str, Any]]
-    channel: Any  # Передаємо канал RabbitMQ для Publisher-вузла
+    proof_skip_reasons: list[str]
+    zkp_payload: dict
+    timestamp: str
+    event_id: str | None
+    channel: aio_pika.abc.AbstractChannel
 
-# Крок 2: Створення Вузлів (Nodes)
 
 def nlp_analyst_node(state: AgentState) -> dict:
-    """Вузол 1: Аналізує текст за допомогою ШІ"""
-    text = state["post_text"]
-    results = analyzer.analyze(text)
-    
-    logger.info("  [NLP Analyst] Finished text analysis.")
-    logger.info(f"    Sentiment: {results['sentiment_score']} | Toxicity: {results['toxicity_score']} | Quality: {results['overall_quality']}")
-    
-    return {"nlp_results": results}
+    return {"nlp_results": state["analyzer"].analyze(state["post_text"])}
+
 
 def scorer_node(state: AgentState) -> dict:
-    """Вузол 2: Рахує фінальний бал і перевіряє поріг"""
-    results = state["nlp_results"]
-    toxicity = results['toxicity_score']
-    
-    if toxicity > 0.5:
-        final_score = 0.0
-        logger.info(" [Scorer] Post rejected due to high toxicity.")
-    else:
-        final_score = round((results['overall_quality'] + results['sentiment_score']) / 2.0, 4)
+    units = {}
+    for name, value in state["nlp_results"].items():
+        probability = Decimal(str(value))
+        if not probability.is_finite() or not 0 <= probability <= 1:
+            raise ValueError(f"Invalid probability for {name}")
+        units[name] = int((probability * METRIC_SCALE).to_integral_value(rounding=ROUND_HALF_UP))
 
-    is_approved = final_score > 0.7
-    logger.info(f" [Scorer] Final Score: {final_score}. Approved for ZKP: {is_approved}")
-    
-    return {"final_score": final_score, "is_approved": is_approved}
-
-def zkp_generator_node(state: AgentState) -> dict:
-    """Вузол 3: Генерує анонімний доказ (працює ТІЛЬКИ якщо пост схвалено)"""
-    logger.info(" [Cryptographer] Generating ZKP Mock...")
-    zkp_payload = {
-        "commitment": state["commitment"],
-        "public_signal": True,
-        "proof_data": {
-            "pi_a": ["mock_value_1", "mock_value_2"],
-            "pi_b": [["mock_value_3", "mock_value_4"]],
-            "pi_c": ["mock_value_5", "mock_value_6"]
-        }
+    policy = state.get("policy") or get_policy()
+    parameters = policy["parameters"]
+    weights = tuple(int(parameters[k]) for k in ("weightSentiment", "weightSafety", "weightQuality"))
+    threshold = int(parameters["scoreThreshold"])
+    toxicity_limit = int(parameters["toxicityLimit"])
+    spam_limit = int(parameters["spamLimit"])
+    units.setdefault("spam_score", 0)
+    toxicity = units["toxicity_score"]
+    components = (units["sentiment_score"], METRIC_SCALE - toxicity, units["overall_quality"])
+    composite = sum(weight * component for weight, component in zip(weights, components))
+    reasons = []
+    if not state["post_text"].strip():
+        reasons.append("empty_text")
+    if toxicity > toxicity_limit:
+        reasons.append("toxicity_above_policy_limit")
+    if composite <= threshold:
+        reasons.append("score_not_above_policy_threshold")
+    if state.get("post_witness") is None:
+        reasons.append("missing_private_witness")
+    if units["spam_score"] > spam_limit:
+        reasons.append("spam_above_policy_limit")
+    return {
+        "policy": policy,
+        "metric_units": units,
+        "final_score": composite / COMPOSITE_SCALE,
+        "is_approved": bool(state["post_text"].strip()) and toxicity <= toxicity_limit and composite > threshold and units["spam_score"] <= spam_limit,
+        "proof_skip_reasons": reasons,
     }
-    return {"zkp_payload": zkp_payload}
+
+
+async def zkp_generator_node(state: AgentState) -> dict:
+    reference = state["commitment"][:12]
+    logger.info("Generating Groth16 proof: commitment=%s score=%.5f", reference, state["final_score"])
+    started = perf_counter()
+    proof = await generate_proof(state["commitment"], state["post_witness"], state["metric_units"], state["policy"])
+    logger.info("Generated Groth16 proof: commitment=%s duration_ms=%.0f", reference, (perf_counter() - started) * 1000)
+    return {"zkp_payload": proof}
+
+
+async def publish_json(channel, queue, payload, message_id=None):
+    await channel.default_exchange.publish(
+        aio_pika.Message(body=json.dumps(payload).encode(), delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+                         message_id=message_id),
+        routing_key=queue,
+        mandatory=True,
+        timeout=5,
+    )
+
 
 async def publisher_node(state: AgentState) -> dict:
-    """Вузол 4: Формує JSON і відправляє у RabbitMQ. (Асинхронний вузол)"""
-    channel = state["channel"]
-    results = state["nlp_results"]
-    
-    # Формуємо та відправляємо аналітику (завжди)
+    proof = state.get("zkp_payload")
     analytics_payload = {
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": state["timestamp"],
         "action_type": "post",
         "commitment": state["commitment"],
-        "sentiment_score": results["sentiment_score"],
-        "toxicity_score": results["toxicity_score"],
-        "overall_quality": results["overall_quality"],
+        **{name: value / METRIC_SCALE for name, value in state["metric_units"].items()},
         "final_score": state["final_score"],
-        "proof_generated": state["is_approved"]
+        "scoring_version": state["policy"]["name"],
+        "policy_hash": state["policy"]["hash"],
+        "proof_generated": proof is not None,
     }
-    await channel.default_exchange.publish(
-        aio_pika.Message(body=json.dumps(analytics_payload).encode(), delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
-        routing_key="analytics_queue"
-    )
-    logger.info(" [Publisher] Analytics safely sent to 'analytics_queue'")
+    await publish_json(state["channel"], "analytics_queue", analytics_payload, state.get("event_id"))
+    if proof is not None:
+        await publish_json(state["channel"], "consensus_queue", proof)
+        logger.info("Published Groth16 proof to consensus_queue: commitment=%s", state["commitment"][:12])
+    return {}
 
-    # Відправляємо доказ, якщо він був згенерований
-    if state["is_approved"] and state.get("zkp_payload"):
-        await channel.default_exchange.publish(
-            aio_pika.Message(body=json.dumps(state["zkp_payload"]).encode(), delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
-            routing_key="consensus_queue"
-        )
-        logger.info("  [Publisher] ZKP Mock safely sent to 'consensus_queue'")
 
-    return {"analytics_payload": analytics_payload}
-
-# Умовний перехід (Супервізор)
 def approval_router(state: AgentState) -> str:
-    """Визначає, куди йти після Scorer'а"""
-    if state["is_approved"]:
-        return "zkp_generator"
-    return "publisher"
+    return "zkp_generator" if state["is_approved"] and state["post_witness"] is not None else "publisher"
 
-# Крок 3 та 4: Збірка та компіляція Графа
+
 workflow = StateGraph(AgentState)
-
 workflow.add_node("nlp_analyst", nlp_analyst_node)
 workflow.add_node("scorer", scorer_node)
 workflow.add_node("zkp_generator", zkp_generator_node)
 workflow.add_node("publisher", publisher_node)
-
 workflow.add_edge(START, "nlp_analyst")
 workflow.add_edge("nlp_analyst", "scorer")
-workflow.add_conditional_edges("scorer", approval_router)
+workflow.add_conditional_edges("scorer", approval_router, ["zkp_generator", "publisher"])
 workflow.add_edge("zkp_generator", "publisher")
 workflow.add_edge("publisher", END)
-
-# Готовий граф, який ми будемо викликати
 agent_graph = workflow.compile()
 
 
-# --- RABBITMQ CONSUMER ---
-async def consume_rabbitmq_messages():
-    """Background task that connects to RabbitMQ and consumes messages."""
-    while True:
+class InvalidWitnessResponse(Exception):
+    pass
+
+
+async def process_post(message, channel, client, analyzer):
+    started = perf_counter()
+    try:
+        body = json.loads(message.body)
+        post_data = body["message"]["data"]
+        if not isinstance(post_data, dict):
+            raise ValueError("Expected a post object")
+    except (ValueError, TypeError, KeyError, RecursionError):
+        logger.warning("Discarding malformed post event")
+        return
+
+    commitment = post_data.get("commitment")
+    witness = None
+    if post_data.get("commitmentVersion") == 1:
+        if not is_commitment(commitment):
+            logger.warning("Discarding post event with an invalid ZKP commitment")
+            return
+        logger.info("Received persisted post event; fetching private witness: commitment=%s", commitment[:12])
+        response = await client.get(f"{POST_SERVICE_URL}/post/reputation-witness/{commitment}")
+        if response.status_code == 404:
+            logger.info("Skipping post event because its post is no longer available")
+            return
+        response.raise_for_status()
         try:
-            connection = await aio_pika.connect_robust(RABBITMQ_URL)
-            
-            async with connection:
-                channel = await connection.channel()
-                exchange = await channel.declare_exchange(EXCHANGE_NAME, aio_pika.ExchangeType.FANOUT, durable=True)
-                queue = await channel.declare_queue(QUEUE_NAME, durable=True)
-                await queue.bind(exchange)
-                await channel.declare_queue("consensus_queue", durable=True)
-                await channel.declare_queue("analytics_queue", durable=True)
-                logger.info(f" Successfully connected to RabbitMQ. Listening on exchange: '{EXCHANGE_NAME}'")
+            witness = response.json()
+            if (not isinstance(witness, dict)
+                    or not all(isinstance(witness.get(field), str) for field in ("text", "userId", "salt"))
+                    or type(witness.get("postId")) is not int
+                    or witness["postId"] <= 0 or len(bytes.fromhex(witness["salt"])) != 32):
+                raise ValueError("Invalid witness fields")
+        except (ValueError, RecursionError) as error:
+            raise InvalidWitnessResponse("Posts returned an invalid witness response") from error
+        text = witness["text"]
+        logger.info("Private witness loaded: commitment=%s", commitment[:12])
+    else:
+        # Pre-migration events still produce analytics but have no private opening.
+        commitment = str(commitment or post_data.get("postId", ""))
+        parts = (post_data.get("title"), post_data.get("content"))
+        text = ". ".join(part for part in parts if isinstance(part, str) and part.strip())
+        logger.info(
+            "Analytics-only event: commitmentVersion=%r. No private witness is available; "
+            "ZKP requires a saved Posts record. For the full local demo run Test_Scripts/run_demo.bat",
+            post_data.get("commitmentVersion"),
+        )
 
-                async with queue.iterator() as queue_iter:
-                    async for message in queue_iter:
-                        async with message.process():
-                            body = json.loads(message.body.decode())
-                            post_data = body.get("message", {}).get("data", {})
-                            
-                            title = post_data.get('title', '')
-                            content = post_data.get('content', '')
-                            full_text = f"{title}. {content}".strip()
-                            extracted_commitment = post_data.get('commitment') or str(post_data.get('postId', 'unknown_id'))
-                            logger.info("\n" + "="*60)
-                            logger.info(f"  NEW POST RECEIVED (ID: {post_data.get('postId')})")
-                            logger.info("="*60)
+    result = await agent_graph.ainvoke({
+        "post_text": text,
+        "commitment": commitment,
+        "post_witness": witness,
+        "analyzer": analyzer,
+        "policy": get_policy(),
+        "timestamp": body.get("sentTime") or datetime.now(timezone.utc).isoformat(),
+        "event_id": message.message_id or (f"post:{commitment}" if commitment else None),
+        "channel": channel,
+    })
+    logger.info(
+        "Processed %s post event: commitment=%r score=%.5f toxicity=%.4f "
+        "proof_generated=%s skip_reason=%s analytics=published duration_ms=%.0f",
+        "analytics-only" if witness is None else "persisted",
+        commitment[:12],
+        result["final_score"],
+        result["metric_units"]["toxicity_score"] / METRIC_SCALE,
+        result.get("zkp_payload") is not None,
+        ",".join(result["proof_skip_reasons"]) or "none",
+        (perf_counter() - started) * 1000,
+    )
 
-                            # Крок 5: Запуск графа
-                            # Формуємо початковий Стан ("чистий блокнот")
-                            initial_state = {
-                                "post_text": full_text,
-                                "commitment": extracted_commitment,
-                                "nlp_results": None,
-                                "final_score": None,
-                                "is_approved": False,
-                                "zkp_payload": None,
-                                "analytics_payload": None,
-                                "channel": channel  # Передаємо канал для Publisher-вузла
-                            }
 
-                            # Граф сам розкидає задачі між агентами і відправляє повідомлення
-                            await agent_graph.ainvoke(initial_state)
-                            logger.info("="*60 + "\n")
-
-        except (aio_pika.exceptions.AMQPConnectionError, Exception) as e:
-            logger.error(f"RabbitMQ connection failed or lost. Retrying in 5 seconds... Error: {e}")
+async def consume_rabbitmq_messages(analyzer, connection_options):
+    tls = ssl.create_default_context(cafile=os.getenv("REPUTATION_CA_FILE") or None)
+    async with httpx.AsyncClient(verify=tls, headers={"X-Internal-Api-Key": os.environ["TRUST_INTERNAL_API_KEY"]}) as client:
+        while True:
+            try:
+                connection = await aio_pika.connect_robust(**connection_options, timeout=5)
+                async with connection:
+                    channel = await connection.channel(on_return_raises=True)
+                    await channel.set_qos(prefetch_count=1)
+                    exchange = await channel.declare_exchange(EXCHANGE_NAME, aio_pika.ExchangeType.FANOUT, durable=True)
+                    queue = await channel.declare_queue(QUEUE_NAME, durable=True)
+                    await queue.bind(exchange)
+                    await channel.declare_queue("consensus_queue", durable=True)
+                    await channel.declare_queue("analytics_queue", durable=True)
+                    async with queue.iterator() as queue_iter:
+                        logger.info("Listening for post events")
+                        logger.info("ZKP admission: score > 0.7, toxicity <= 0.5, passport spam gate, commitmentVersion=1 and a private witness from Posts")
+                        async for message in queue_iter:
+                            async with message.process(requeue=True):
+                                await process_post(message, channel, client, analyzer)
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if status < 500 and status not in (408, 429):
+                    raise
+                logger.error("Posts witness lookup returned HTTP %d. Retrying in 5 seconds", status)
+            except httpx.RequestError as error:
+                logger.error("Posts witness lookup failed (%s). Retrying in 5 seconds", type(error).__name__)
+            except InvalidWitnessResponse as error:
+                logger.error("%s. Retrying in 5 seconds", error)
+            except (AMQPError, ConnectionError, TimeoutError) as error:
+                logger.error("Agent delivery failed (%s). Retrying in 5 seconds", type(error).__name__)
             await asyncio.sleep(5)
 
 
-# --- FASTAPI LIFESPAN & SETUP ---
+def log_consumer_exit(task):
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("Post consumer stopped after an unexpected error", exc_info=error)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task = asyncio.create_task(consume_rabbitmq_messages())
-    yield
-    task.cancel()
+    post_url = httpx.URL(POST_SERVICE_URL)
+    if post_url.scheme != "https" or not post_url.host:
+        raise ValueError("POST_SERVICE_URL must be an absolute HTTPS URL")
+    connection_options = rabbitmq_connection_options(os.environ)
+    await check_prover()
+    analyzer = await asyncio.to_thread(TextAnalyzer)
+    task = asyncio.create_task(consume_rabbitmq_messages(analyzer, connection_options))
+    task.add_done_callback(log_consumer_exit)
+    app.state.consumer = task
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        await close_worker()
+
 
 app = FastAPI(lifespan=lifespan)
 
+
 @app.get("/")
-def read_root():
+def read_root(request: Request):
+    if request.app.state.consumer.done():
+        raise HTTPException(status_code=503, detail="Post consumer stopped")
     return {"status": "LangGraph AI Agent System is running and listening to RabbitMQ"}

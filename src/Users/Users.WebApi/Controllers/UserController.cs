@@ -1,3 +1,4 @@
+using MessageBus.Security;
 ﻿
 using Azure.Core;
 using Elasticsearch.Net;
@@ -5,9 +6,13 @@ using MassTransit;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Serilog;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using Users.Application.Contracts.DTOs;
 using Users.Application.UseCases.Commands;
@@ -22,28 +27,17 @@ namespace Users.WebApi.Controllers
 
     [Route("[controller]")]
     [ApiController]
-    [Authorize]
+    [AllowAnonymous]
     public class UserController : ControllerBase
     {
+        internal const string PostOwnerClient = "PostOwnerLookup";
+
         public class UpdateReputationRequest
         {
-            public string Commitment { get; set; }
-            public string Status { get; set; }
-        }
-
-        public class PostDto
-        {
-            public int Id { get; set; }
-
-            public string Title { get; set; }
-
-            public string Content { get; set; }
-
-            public string UserId { get; set; }
             public string? Commitment { get; set; }
-
-            public DateTime Date { get; set; }
         }
+
+        private sealed record PostOwner(int PostId, string UserId);
 
         private readonly IMediator mediator;
         private readonly HttpClient _httpClient;
@@ -54,39 +48,73 @@ namespace Users.WebApi.Controllers
             this.mediator = mediator;
             this.logger = logger;
             _UserDbContext = userDbContext;
-            _httpClient = httpClientFactory.CreateClient();
+            _httpClient = httpClientFactory.CreateClient(PostOwnerClient);
         }
 
+        [InternalServiceOnly]
         [HttpPost("updatereputation")]
         [AllowAnonymous]
-        public async Task<IActionResult> UpdateReputation([FromBody] UpdateReputationRequest request)
+        public async Task<IActionResult> UpdateReputation([FromBody] UpdateReputationRequest request,
+            [FromServices] IConfiguration configuration, CancellationToken cancellationToken)
         {
-            string postServiceUrl = $"https://localhost:7028/post/GetUserPostByCommitment/{request.Commitment}";
-            var postResponse = await _httpClient.GetAsync(postServiceUrl);
+            if (request.Commitment == null || !Regex.IsMatch(request.Commitment, @"\A(0|[1-9][0-9]{0,76})\z"))
+                return BadRequest();
 
-            var post = await postResponse.Content.ReadFromJsonAsync<PostDto>();
+            var postServiceUrl = (configuration["POST_SERVICE_URL"] ?? "https://localhost:7028").TrimEnd('/');
+            if (!Uri.TryCreate(postServiceUrl, UriKind.Absolute, out var postServiceUri)
+                || postServiceUri.Scheme != Uri.UriSchemeHttps)
+                throw new InvalidOperationException("POST_SERVICE_URL must be an absolute HTTPS URL.");
 
-            if (post == null)
+            PostOwner? owner;
+            try
             {
-                return NotFound(new { message = "Post with this commitment not found." });
+                using var lookup = new HttpRequestMessage(System.Net.Http.HttpMethod.Get, $"{postServiceUrl}/post/GetUserPostByCommitment/{request.Commitment}");
+                lookup.Headers.Add(InternalServiceAccess.Header, InternalServiceAccess.Key(configuration));
+                using var postResponse = await _httpClient.SendAsync(lookup, cancellationToken);
+                if (postResponse.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    return NotFound();
+                if (!postResponse.IsSuccessStatusCode)
+                {
+                    logger.Warning("Posts owner lookup returned HTTP {StatusCode}", (int)postResponse.StatusCode);
+                    return StatusCode(StatusCodes.Status502BadGateway);
+                }
+                owner = await postResponse.Content.ReadFromJsonAsync<PostOwner>(cancellationToken);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or JsonException)
+            {
+                logger.Warning(ex, "Posts owner lookup failed");
+                return StatusCode(StatusCodes.Status502BadGateway);
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                logger.Warning(ex, "Posts owner lookup timed out");
+                return StatusCode(StatusCodes.Status504GatewayTimeout);
+            }
+            if (owner == null || owner.PostId <= 0 || string.IsNullOrWhiteSpace(owner.UserId))
+                return StatusCode(StatusCodes.Status502BadGateway);
+
+            await using var transaction = await _UserDbContext.Database.BeginTransactionAsync(cancellationToken);
+            _UserDbContext.ReputationAwards.Add(new ReputationAward { PostId = owner.PostId });
+            try
+            {
+                await _UserDbContext.SaveChangesAsync(cancellationToken);
+            }
+            catch (DbUpdateException ex) when (ex.InnerException is SqlException { Number: 2601 or 2627 })
+            {
+                // The primary key ensures that concurrent deliveries count once.
+                logger.Information("Reputation already awarded for PostId {PostId}; returning HTTP 204", owner.PostId);
+                return NoContent();
             }
 
-            var user = await _UserDbContext.Users
-                .FirstOrDefaultAsync(u => u.Id == post.UserId);
+            var updated = await _UserDbContext.Users.Where(u => u.Id == owner.UserId)
+                .ExecuteUpdateAsync(user => user.SetProperty(u => u.ReputationScore, u => (u.ReputationScore ?? 0) + 1),
+                    cancellationToken);
+            if (updated == 0)
+                return NotFound();
 
-            if (user == null)
-            {
-                return NotFound(new { message = "Author of this post not found." });
-            }
-
-            if(user.ReputationScore == null)
-                user.ReputationScore = 1;
-            else
-                user.ReputationScore += 1;
-
-            await _UserDbContext.SaveChangesAsync();
-
-            return Ok(new { message = "Reputation successfully increased!" });
+            await transaction.CommitAsync(cancellationToken);
+            logger.Information("Reputation increased by 1 for PostId {PostId}; returning HTTP 204", owner.PostId);
+            return NoContent();
         }
 
 
