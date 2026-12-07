@@ -5,6 +5,11 @@ pushd "%~dp0" || exit /b 1
 if /i "%~1"=="--configured" goto :configured
 python launch_trust_system.py %*
 set "_trust_exit=%errorlevel%"
+if not "%_trust_exit%"=="0" if /i not "%~1"=="--check" (
+    echo.
+    echo Trust System could not start. Review the error above.
+    pause
+)
 popd
 exit /b %_trust_exit%
 
@@ -17,16 +22,7 @@ if not "%~1"=="" if not defined _trust_check (
     goto :failed
 )
 
-if not defined POST_WITNESS_TOKEN (
-    echo Set POST_WITNESS_TOKEN in trust-system.json to the same value configured in Posts. >&2
-    goto :failed
-)
-if not defined REPUTATION_SERVICE_TOKEN (
-    echo Set REPUTATION_SERVICE_TOKEN in trust-system.json to the same value configured in Posts and Users. >&2
-    goto :failed
-)
-
-python -c "import aio_pika, clickhouse_driver, fastapi, httpx, langgraph.graph, torch, transformers, uvicorn" >nul
+python -c "import cryptography, sklearn, joblib, aio_pika, clickhouse_driver, fastapi, httpx, langgraph.graph, torch, transformers, uvicorn" >nul
 if errorlevel 1 (
     echo Use the Python environment with the Trust System dependencies installed. >&2
     echo python -m pip install aio-pika clickhouse-driver fastapi httpx langgraph torch transformers uvicorn >&2
@@ -34,7 +30,7 @@ if errorlevel 1 (
 )
 if defined CONSENSUS_VALIDATOR_CONFIG (
     python -c "import os; from validator_quorum import load_validators; load_validators(os.environ['CONSENSUS_VALIDATOR_CONFIG'])" >nul 2>&1 || (
-        echo CONSENSUS_VALIDATOR_CONFIG requires at least four distinct validator URLs and 64-character hex keys. >&2
+        echo CONSENSUS_VALIDATOR_CONFIG requires at least four distinct validator URLs and Ed25519 public_key values. >&2
         goto :failed
     )
 )

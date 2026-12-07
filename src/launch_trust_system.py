@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 STRING_SETTINGS = {
-    "POST_WITNESS_TOKEN", "REPUTATION_SERVICE_TOKEN", "POST_SERVICE_URL", "REPUTATION_URL",
+    "TRUST_INTERNAL_API_KEY", "POLICY_REGISTRY_PATH", "REPUTATION_POLICY_HASH", "ZKP_PROCESS_MODE", "POST_WITNESS_TOKEN", "REPUTATION_SERVICE_TOKEN", "POST_SERVICE_URL", "REPUTATION_URL",
     "REPUTATION_CA_FILE", "RABBITMQ_URL", "CLICKHOUSE_HOST", "CLICKHOUSE_USER",
     "CLICKHOUSE_PASSWORD", "CLICKHOUSE_DB", "NLP_MODELS_PATH", "ZKP_ARTIFACT_DIR", "CONSENSUS_CA_FILE",
     "RABBITMQ_USER", "RABBITMQ_PASSWORD", "GF_SECURITY_ADMIN_PASSWORD",
@@ -92,6 +92,18 @@ def main():
     path = ROOT / "trust-system.json"
     try:
         environment = load_environment(path)
+        for name, default in (
+            ("POST_SERVICE_URL", "https://localhost:7028"),
+            ("REPUTATION_URL", "https://localhost:7075/user/updatereputation"),
+        ):
+            try:
+                url = urlsplit(environment.get(name, default))
+                valid = url.scheme == "https" and bool(url.hostname)
+            except ValueError:
+                valid = False
+            if not valid:
+                raise ValueError(f"{name} must be an absolute HTTPS URL")
+        required_setting(environment, "TRUST_INTERNAL_API_KEY")
         rabbitmq_connection_options(environment)
         required_setting(environment, "CLICKHOUSE_USER")
         required_setting(environment, "CLICKHOUSE_PASSWORD")

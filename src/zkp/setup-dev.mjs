@@ -17,7 +17,7 @@ try {
     'reputation.circom', '--r1cs', '--wasm', '--sym', '-o', relative(process.cwd(), work),
   ], { stdio: 'inherit' });
 
-  snark('powersoftau', 'new', 'bn128', '11', local('initial.ptau'));
+  snark('powersoftau', 'new', 'bn128', '13', local('initial.ptau'));
   snark('powersoftau', 'contribute', local('initial.ptau'), local('contributed.ptau'),
     '--name=Local development phase 1', contribution());
   snark('powersoftau', 'prepare', 'phase2', local('contributed.ptau'), local('final.ptau'));
@@ -33,5 +33,6 @@ try {
     copyFileSync(local(file), join(artifacts, file));
   }
 } finally {
+  if (!resolve(work).startsWith(resolve(artifacts) + (process.platform === "win32" ? "\\" : "/"))) throw new Error("Unsafe setup cleanup path");
   rmSync(work, { recursive: true });
 }

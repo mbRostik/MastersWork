@@ -1,17 +1,13 @@
-﻿using FluentValidation.AspNetCore;
+using FluentValidation.AspNetCore;
 using MassTransit;
 using MessageBus.Messages.Events.IdentityServerService;
 using MessageBus.Messages.Events.PostService;
 using MessageBus.Messages.Events.UserService;
-using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.IdentityModel.JsonWebTokens;
-using Microsoft.IdentityModel.Tokens;
 using RabbitMQ.Client;
 using Serilog;
 using Serilog.Sinks.Elasticsearch;
-using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Text;
 using Users.Application.Contracts.Interfaces;
@@ -101,34 +97,7 @@ builder.Services.AddMassTransit(x =>
     });
 });
 
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
-    .AddJwtBearer(options =>
-    {
-        options.TokenValidationParameters.ValidateIssuer = false;
-        options.TokenValidationParameters.ValidateAudience = false;
-        options.TokenValidationParameters.ValidateLifetime = false;
-        options.TokenValidationParameters.RequireExpirationTime = false;
-        options.TokenValidationParameters.RequireSignedTokens = false;
-        options.TokenValidationParameters.RequireAudience = false;
-        options.TokenValidationParameters.ValidateActor = false;
-        options.TokenValidationParameters.ValidateIssuerSigningKey = false;
-
-        options.TokenValidationParameters.SignatureValidator = delegate (string token, TokenValidationParameters parameters)
-        {
-            var jwtHandler = new JsonWebTokenHandler();
-            var jsonToken = jwtHandler.ReadJsonWebToken(token);
-            return jsonToken;
-        };
-        options.TokenValidationParameters.IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes("TempData"));
-
-        var jwtBearerSettings = builder.Configuration.GetSection("JwtBearer");
-
-        options.Authority = jwtBearerSettings["Authority"];
-
-        options.RequireHttpsMetadata = false;
-        options.Audience = "Users.WebApi";
-    });
-
+// HTTP authentication is disabled for the requested prototype workflow.
 var app = builder.Build();
 
 if (app.Environment.IsDevelopment())
@@ -143,8 +112,6 @@ if (app.Environment.IsDevelopment())
 //    context.Database.Migrate();
 //}
 app.UseRouting();
-app.UseAuthentication();
-app.UseAuthorization();
 
 app.UseEndpoints(endpoints =>
 {

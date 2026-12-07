@@ -1,3 +1,4 @@
+using MessageBus.Security;
 ﻿using MassTransit;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
@@ -20,11 +21,9 @@ namespace Posts.WebApi.Controllers
 {
     [Route("[controller]")]
     [ApiController]
-    [Authorize]
+    [AllowAnonymous]
     public class PostController : ControllerBase
     {
-        internal const string PostAuthorScheme = "SignedPostAuthor";
-
         private readonly IMediator mediator;
         private readonly Serilog.ILogger logger;
         private readonly PostDbContext dbContext;
@@ -36,13 +35,10 @@ namespace Posts.WebApi.Controllers
         }
 
         [AllowAnonymous]
+        [InternalServiceOnly]
         [HttpGet("GetUserPostByCommitment/{commitment}")]
-        public async Task<IActionResult> GetUserPostByCommitment(string commitment,
-            [FromServices] IConfiguration configuration, CancellationToken cancellationToken)
+        public async Task<IActionResult> GetUserPostByCommitment(string commitment, CancellationToken cancellationToken)
         {
-            if (!HasServiceToken(configuration["REPUTATION_SERVICE_TOKEN"]))
-                return Unauthorized();
-
             var owner = await dbContext.Posts
                 .Where(p => p.Commitment == commitment && p.CommitmentSalt != null)
                 .Select(p => new { PostId = p.Id, p.UserId })
@@ -52,14 +48,11 @@ namespace Posts.WebApi.Controllers
         }
 
         [AllowAnonymous]
+        [InternalServiceOnly]
         [HttpGet("reputation-witness/{commitment}")]
         [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
-        public async Task<IActionResult> GetReputationWitness(string commitment,
-            [FromServices] IConfiguration configuration, CancellationToken cancellationToken)
+        public async Task<IActionResult> GetReputationWitness(string commitment, CancellationToken cancellationToken)
         {
-            if (!HasServiceToken(configuration["POST_WITNESS_TOKEN"]))
-                return Unauthorized();
-
             var post = await dbContext.Posts.AsNoTracking()
                 .SingleOrDefaultAsync(p => p.Commitment == commitment && p.CommitmentSalt != null, cancellationToken);
 
@@ -75,10 +68,6 @@ namespace Posts.WebApi.Controllers
             });
         }
 
-        private bool HasServiceToken(string? token) => !string.IsNullOrWhiteSpace(token) &&
-            CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(Request.Headers.Authorization.ToString()),
-                Encoding.UTF8.GetBytes($"Bearer {token}"));
-        
         [HttpGet("GetUserPosts")]
         public async Task<ActionResult<List<GiveProfilePostsDTO>>> GetUserPosts()
         {
@@ -98,7 +87,7 @@ namespace Posts.WebApi.Controllers
             }
         }
 
-        [Authorize(AuthenticationSchemes = PostAuthorScheme)]
+        [AllowAnonymous]
         [HttpPost("CreatePost")]
         public async Task<ActionResult> CreatePost([FromBody] CreatePostDTO model, CancellationToken cancellationToken)
         {
@@ -110,20 +99,32 @@ namespace Posts.WebApi.Controllers
                 return BadRequest(validationResult.Errors.Select(e => new { error = e.ErrorMessage }));
             }
 
-            var userId = HttpContext.User.Claims.FirstOrDefault(c => c.Type == ClaimTypes.NameIdentifier)?.Value;
+            var userId = model.UserId;
             if (string.IsNullOrWhiteSpace(userId))
-                return Forbid(PostAuthorScheme);
+                return BadRequest("UserId is required in the request body.");
             logger.Information("Starting CreatePost for UserId {UserId}", userId);
 
             model.UserId = userId;
+            model.Title ??= string.Empty;
+            model.Content ??= string.Empty;
 
             try
             {
-                var result = await mediator.Send(new CreatePostCommand(model), cancellationToken);
+                if (!await dbContext.Users.AnyAsync(user => user.Id == userId, cancellationToken))
+                {
+                    dbContext.Users.Add(new User { Id = userId });
+                    await dbContext.SaveChangesAsync(cancellationToken);
+                }
+                var result = await mediator.Send(new CreatePostCommand(model, SkipCategoryPrediction: true), cancellationToken);
                 if (result)
                 {
                     logger.Information("Post created successfully for UserId {UserId}", userId);
-                    return Ok();
+                    var created = await dbContext.Posts.AsNoTracking()
+                        .Where(post => post.UserId == userId && post.Title == model.Title && post.Content == model.Content)
+                        .OrderByDescending(post => post.Id)
+                        .Select(post => new { postId = post.Id, post.Commitment, commitmentVersion = 1 })
+                        .FirstAsync(cancellationToken);
+                    return Ok(created);
                 }
                 logger.Warning("Failed to create post for UserId {UserId}", userId);
                 return BadRequest("There was a problem while creating the post");

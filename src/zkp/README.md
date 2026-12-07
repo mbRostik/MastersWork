@@ -1,52 +1,46 @@
-# Доказ для нарахування репутації
+# Репутаційний конвеєр і паспорт політики
 
-AgentService обчислює `0,30 × S(T) + 0,40 × (1 − Tx(T)) + 0,30 × Q(T)`. Кожна ймовірність квантується до чотирьох десяткових знаків, а композитний бал обчислюється в цілих одиницях `1/1 000 000`. Для доказу потрібні одночасно бал `> 0,7` і токсичність `≤ 0,5`. Друге правило зберігає наявний фільтр модерації. ClickHouse отримує фактичний бал навіть для відхилених постів.
+## Запуск
 
-Posts зберігає випадкову 32-байтову сіль разом із постом. Commitment — це `Poseidon(Poseidon(author, postId, textDigest), saltHigh, saltLow)`, де `author` і `textDigest` — перші 31 байт SHA-256 від UTF-8 ідентифікатора автора та тексту аналізу. Сіль надходить агенту через окремий HTTPS-ендпоінт. Circom перевіряє відкриття збереженого commitment, діапазони трьох метрик, формулу і обидві умови допуску. Публічні сигнали Groth16 містять commitment поста та окремий Poseidon commitment композитного бала. Валідатор отримує доказ і ці два сигнали, а ClickHouse отримує оцінки окремим каналом аналітики. NLP-оцінки для свідка надає довірений AgentService поза схемою.
+1. Встановіть Python-залежності: `python -m pip install -r requirements-trust.txt`. Потрібні Node.js/npm, Docker Desktop і локальні Transformer-моделі в `models/sentiment`, `models/toxicity`, `models/quality`.
+2. Заповніть приватний `trust-system.json` за `trust-system.example.json`. `TRUST_INTERNAL_API_KEY` — спільний випадковий секрет щонайменше з 32 символів. Наявний локальний файл уже заповнений. Не публікуйте його. Непорожні змінні середовища мають пріоритет.
+3. Перезберіть і вручну запустіть Posts.WebApi та Users.WebApi з HTTPS. Вони читають той самий внутрішній ключ зі змінної середовища або з `trust-system.json`, знайденого в батьківських каталогах робочого каталогу. Перевірте адреси `POST_SERVICE_URL` і `REPUTATION_URL`. Довірте ASP.NET dev-сертифікат (`dotnet dev-certs https --trust`) або задайте PEM CA.
+4. `launch.bat --check` перевіряє залежності й артефакти. `launch.bat` відкриває консолі Analytics, Consensus з десятьма окремими валідаторами та Agent. Він не запускає .NET. Дочекайтесь `Listening for post events`.
+5. `Test_Scripts\run_normal_traffic.bat` створює справжні дописи через `POST /post/CreatePost`. `run_bot_attack.bat` створює сплеск переважно токсичних HTTP-дописів. Параметри: `--count`, `--interval`, `--timeout`.
+6. Grafana: `http://localhost:3000`, Dashboards → Trust System, інтервал Last 15 minutes, refresh 5s. Облікові дані читаються з приватної локальної конфігурації. Дашборди показують оцінки, статуси доказів/голосів і сплески подій.
 
-## Локальний запуск
+IdentityServer для демонстрації не потрібен. Публічне створення тестових дописів залишається доступним, але отримання свідка/автора й нарахування репутації вимагають `X-Internal-Api-Key`. Цю перевірку виконує окремий MVC-фільтр незалежно від `AllowAnonymous`. Ключ автоматично передають агент, координатор і службовий клієнт Users.
 
-1. Запустіть Docker Desktop. У PowerShell із каталогу `src` активуйте Python-середовище з потрібними пакетами. Якщо середовище нове, встановіть залежності командою `python -m pip install aio-pika clickhouse-driver fastapi httpx langgraph torch transformers uvicorn`. Додайте Node.js і npm до `PATH`. Агент шукає локальні моделі `sentiment`, `toxicity` і `quality` у каталозі `models`. Для іншого каталогу задайте `NLP_MODELS_PATH`.
-2. Заповніть `trust-system.json` у каталозі `src`. Якщо файлу ще немає, скопіюйте `trust-system.example.json`. Задайте `POST_WITNESS_TOKEN` спільно для Posts і AgentService, а `REPUTATION_SERVICE_TOKEN` спільно для Posts, Users і ConsensusService. Під час `launch.bat` непорожні змінні середовища мають пріоритет над JSON. `null` залишає параметр зі значенням, яке використовує сервіс або launcher за замовчуванням. Git ігнорує локальний `trust-system.json`.
+## P0 і P1
 
-   Для першого налаштування за відсутності токенів можна створити два окремі значення та зберегти їх у JSON і .NET User Secrets для режиму Development.
+Реєстр `policies/registry.json` зберігає параметри, SHA-256 артефактів, результати оцінювання та статус. Звичайний запуск використовує активну P1. `POLICY_REGISTRY_PATH` задає інший реєстр, `REPUTATION_POLICY_HASH` — конкретну версію. Невідомі й відкликані записи відхиляються; статус `research` доступний лише з явним `POLICY_ALLOW_RESEARCH=1` на стенді.
 
-   ```powershell
-   $trustConfig = Get-Content .\trust-system.json -Raw | ConvertFrom-Json
-   $trustConfig.POST_WITNESS_TOKEN = python -c "import secrets; print(secrets.token_hex(32))"
-   $trustConfig.REPUTATION_SERVICE_TOKEN = python -c "import secrets; print(secrets.token_hex(32))"
-   $trustConfig | ConvertTo-Json -Depth 8 | Set-Content .\trust-system.json -Encoding utf8
-   dotnet user-secrets set POST_WITNESS_TOKEN $trustConfig.POST_WITNESS_TOKEN --project Posts/Posts.WebApi
-   dotnet user-secrets set REPUTATION_SERVICE_TOKEN $trustConfig.REPUTATION_SERVICE_TOKEN --project Posts/Posts.WebApi
-   dotnet user-secrets set REPUTATION_SERVICE_TOKEN $trustConfig.REPUTATION_SERVICE_TOKEN --project Users/Users.WebApi
-   ```
+P0 — історична згортка `0.30*S + 0.40*(1-Tx) + 0.30*Q`, зі старим перетворенням тональності та без спеціалізованого антиспаму. Вона не допущена до звичайного запуску. P1 має ваги `0/1/0`: S і Q залишені для діагностики. Її `C > 0.7` фактично вимагає `Tx < 0.3`; додатково перевіряються `Tx <= 0.5` і `spam <= 0.5`. Це числове правило допуску, а не модель загальної корисності тексту.
 
-3. Застосуйте SQL Server міграції та запустіть .NET API окремо, наприклад із Visual Studio. Posts застосовує свої міграції під час старту. Для Users виконайте `dotnet ef database update --project Users/Users.Infrastructure.Data --startup-project Users/Users.WebApi --context UserDbContext` із налаштованим підключенням до SQL Server. Історичні commitment зберігаються. Події без приватного відкриття обробляються лише для аналітики. Довіртеся локальному HTTPS-сертифікату ASP.NET через `dotnet dev-certs https --trust` або задайте PEM CA для Python через `REPUTATION_CA_FILE`. Типове значення `POST_SERVICE_URL` — `https://localhost:7028`, а `REPUTATION_URL` — `https://localhost:7075/user/updatereputation`. Задайте ці змінні, якщо використовуєте інші адреси.
-4. Виконайте `.\launch.bat`. Launcher піднімає RabbitMQ і ClickHouse через Docker Compose, а потім відкриває вікна з логами AnalyticsService, ConsensusService та AgentService. Дочекайтеся `Listening for post events` перед створенням поста. Для `CreatePost` потрібен підписаний токен IdentityServer з аудиторією `Posts.WebApi` і ідентифікатором автора. Для іншої адреси IdentityServer задайте `JwtBearer__Authority` у процесі Posts.
+У P1 `S=P(positive)+0.5*P(neutral)`. Для англійської токсичності використовується toxic-bert, для української — навчений символьний TF-IDF + LogisticRegression. Англійський антиспам — TF-IDF + MultinomialNB. Український спам цим класифікатором не підтримується. Мова визначається простою евристикою частки кирилиці; змішані тексти потребують окремої перевірки.
 
-За першого запуску launcher встановлює відсутні npm-залежності через `npm ci` та збирає локальні ZKP-артефакти, якщо всі три файли відсутні. Наявний комплект повторно використовується. Щоб використати підготовлений комплект, задайте `ZKP_ARTIFACT_DIR` із `reputation_js/reputation.wasm`, `reputation.zkey` і `verification_key.json`. Для робочого середовища використовуйте артефакти перевіреної багатосторонньої церемонії з тією самою схемою.
+Повторне навчання: `python -m experiments.revise_models`. Воно створює нові артефакти й паспорт, тому змінює policy hash. Виконуйте його окремо від поточних кампаній. Реальні звіти 04.12.2026 збережені в `experiments/revision_20261204`.
 
-Команда `.\launch.bat --check` перевіряє підготовлене середовище без запуску сервісів. Типові параметри `RABBITMQ_URL` і `CLICKHOUSE_*` відповідають локальним контейнерам у Docker Compose. Якщо RabbitMQ і ClickHouse вже запущені окремо, задайте `"TRUST_SKIP_DOCKER": true` у JSON і вкажіть параметри підключення до цих сервісів. Для Grafana виконайте `docker compose up -d grafana`.
+## Доказ і аудит
 
-Для дашбордів використовуйте `post_analytics_with_consensus`. Представлення поєднує історичний `consensus_result` і нові результати навіть за різного порядку запису подій. `scoring_version = 'composite-v1'` відокремлює вимірювання за новою формулою. `post_consensus` містить кількість голосів і кворум. `NO_QUORUM` означає, що валідний доказ повернеться в чергу для повторної спроби.
+Posts створює випадкову 32-байтову сіль та `K=Poseidon(Poseidon(author,postId,textDigest),saltHigh,saltLow)`. AgentService отримує свідок через захищений HTTPS-контракт. Оцінки квантуються до 1/10000, ваги — цілі відсотки із сумою 100. Circom перевіряє відкриття K, діапазони, параметризовану згортку, пороги спаму й токсичності та `policyHash`.
 
-## Валідатори
+Порядок трьох публічних сигналів: `[scoreCommitment,postCommitment,policyHash]`. Паспорт зв'язує параметри з дайджестами канонічних маніфестів моделей та емпіричного звіту. Агент перевіряє файли моделей перед завантаженням. Координатор повторно перевіряє статус після голосування, перед викликом Users.
 
-Якщо `CONSENSUS_VALIDATOR_CONFIG` має значення `null`, `launch.bat` запускає 10 окремих процесів `ValidatorService` на портах 8031–8040. `start_consensus_cluster.py` генерує ключ для кожного процесу й передає список адрес і ключів координатору. Кожен процес незалежно перевіряє Groth16. Координатор перевіряє доказ і чекає щонайменше сім позитивних голосів. Кожен голос автентифіковано окремим ключем і прив’язано до доказу та випадкового ідентифікатора спроби.
+ZKP доводить правило над **поданими** оцінками, а не правильність NLP inference. За чесність оцінювання й допуск паспорта відповідає оператор реєстру. ClickHouse/Grafana — внутрішній довірений аналітичний контур з відкритими числовими метриками; валідатори не отримують приватний свідок.
 
-Для підключення до вже запущених валідаторів задайте `CONSENSUS_VALIDATOR_CONFIG` у `trust-system.json` як масив об’єктів `{"url": "https://validator.example/verify", "key": "<64 hex-символи>"}`. Потрібні щонайменше чотири різні URL і різні ключі. Кожен вузол `ValidatorService` отримує свій ключ через `REPUTATION_VALIDATOR_KEY`, а координатор отримує список із JSON. У цьому режимі launcher запускає координатор, який звертається до вказаних вузлів. `CONSENSUS_CA_FILE` задає довірений PEM CA, `CONSENSUS_VOTE_TIMEOUT` задає час очікування в секундах. Типове значення — 15. Для прямого запуску `python ConsensusService.py` список можна передати через однойменну змінну середовища.
+У `post_consensus` зберігаються `policy_hash`, `score_commitment` і `proof_json`. Це публічний матеріал для перевірки доказу та подальшого вибіркового відкриття бала за наявності солі. `post_analytics_with_consensus` зводить оцінки та статуси без мутацій `ALTER UPDATE`. Дедуплікаційне вікно MergeTree явно встановлено в 10000 блоків.
 
-## Відтворення перевірок
+## Валідатори та worker
 
-Після запуску `launch.bat` дочекайтеся `Listening for post events`. Команда `Test_Scripts\run_normal_traffic.bat --count 1` надсилає синтетичний допис безпосередньо в RabbitMQ. Агент обчислює бал, а AnalyticsService зберігає його в ClickHouse із `proof_generated = false`. Без `--count` генератор надсилає 50 дописів з інтервалом 6 секунд.
+За `CONSENSUS_VALIDATOR_CONFIG=null` launcher запускає десять ValidatorService на портах 8031–8040. Для кожного генерується окрема пара Ed25519; координатор отримує тільки публічний ключ. Голос прив'язано до yes/no, випадкового challenge й SHA-256 пакета. Для зовнішніх вузлів конфігурація має вигляд `[{"url":"https://validator.example/verify","public_key":"<64 hex>"}]`; приватний 32-байтовий ключ вузла передається через `REPUTATION_VALIDATOR_PRIVATE_KEY`.
 
-Для наскрізної перевірки запустіть Posts і Users з актуальними міграціями. Задайте в PowerShell `POSTS_ACCESS_TOKEN` як змінну середовища з підписаним токеном тестового користувача для аудиторії `Posts.WebApi`. Команда `Test_Scripts\run_normal_traffic.bat --api` створює один справжній допис через `POST /post/CreatePost`. Запит запускає `PostCreatedHandler`, а доказ і кворум залежать від бала допису. `--count` дозволяє задати іншу кількість дописів.
+Кворум — `floor(2*n/3)+1`, для десяти вузлів сім. Брак голосів дає `NO_QUORUM` і повтор, `APPROVED` — тільки після HTTP 204 Users. Звичайний пул має щонайменше чотири вузли; один вузол є окремим лабораторним baseline. Це перевірка з довіреним координатором, без класичних фаз PBFT і зміни ведучого. Генератор ключів і спільний хост також залишаються довіреними.
 
-Після `npm run setup:dev` виконайте з `src`:
+Python утримує постійний Node.js worker. Ключ перевірки, WASM і zkey читаються один раз та кешуються. Збій каналу або тайм-аут 60 с завершує worker; наступний виклик створює його повторно. `ZKP_PROCESS_MODE=oneshot` залишено для порівняння накладних витрат. Після зміни схеми виконайте `cd zkp`, `npm ci`, `npm run setup:dev`; використовуйте один узгоджений комплект WASM/zkey/verification key. Локальна dev-церемонія не є багатостороннім production setup.
 
-```powershell
-python -m unittest Test_Scripts.test_reputation -v
-python -m unittest Test_Scripts.test_validator_cluster -v
-```
+## Перевірки
 
-Перший тест перебирає всі 176 розміщень від нуля до трьох несправних валідаторів. Другий запускає десять процесів і надсилає справжній доказ через HTTP. Один недоступний валідатор і два підписані голоси проти залишають 7/10 голосів за. Вимкнення ще одного валідатора залишає 6/10, і доказ втрачає кворум. Межа 30% стосується валідаторів у мережевому протоколі з довіреним координатором і доступним брокером. Стійкість самого координатора чи брокера потребує окремого експерименту.
+`python -m unittest Test_Scripts.test_agent_delivery Test_Scripts.test_trust_reliability Test_Scripts.test_policy_passport -v`
+
+Паспортні тести використовують справжній Groth16, підміну сигналів/параметрів і відкликання. Перевіряються підписи та replay. Окремий Docker-стенд і `python -m experiments.revision_run` вимірюють конкурентну винагороду й парну P0/P1-кампанію через збережені дописи. Журнали листопадового стенду характеризують попередню версію і не є новим навантажувальним тестом P1.

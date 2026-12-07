@@ -1,3 +1,4 @@
+using MessageBus.Security;
 ﻿
 using Azure.Core;
 using Elasticsearch.Net;
@@ -26,7 +27,7 @@ namespace Users.WebApi.Controllers
 
     [Route("[controller]")]
     [ApiController]
-    [Authorize]
+    [AllowAnonymous]
     public class UserController : ControllerBase
     {
         internal const string PostOwnerClient = "PostOwnerLookup";
@@ -50,16 +51,12 @@ namespace Users.WebApi.Controllers
             _httpClient = httpClientFactory.CreateClient(PostOwnerClient);
         }
 
+        [InternalServiceOnly]
         [HttpPost("updatereputation")]
         [AllowAnonymous]
         public async Task<IActionResult> UpdateReputation([FromBody] UpdateReputationRequest request,
             [FromServices] IConfiguration configuration, CancellationToken cancellationToken)
         {
-            var token = configuration["REPUTATION_SERVICE_TOKEN"];
-            if (string.IsNullOrWhiteSpace(token) || !CryptographicOperations.FixedTimeEquals(
-                Encoding.UTF8.GetBytes(Request.Headers.Authorization.ToString()), Encoding.UTF8.GetBytes($"Bearer {token}")))
-                return Unauthorized();
-
             if (request.Commitment == null || !Regex.IsMatch(request.Commitment, @"\A(0|[1-9][0-9]{0,76})\z"))
                 return BadRequest();
 
@@ -72,7 +69,7 @@ namespace Users.WebApi.Controllers
             try
             {
                 using var lookup = new HttpRequestMessage(System.Net.Http.HttpMethod.Get, $"{postServiceUrl}/post/GetUserPostByCommitment/{request.Commitment}");
-                lookup.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+                lookup.Headers.Add(InternalServiceAccess.Header, InternalServiceAccess.Key(configuration));
                 using var postResponse = await _httpClient.SendAsync(lookup, cancellationToken);
                 if (postResponse.StatusCode == System.Net.HttpStatusCode.NotFound)
                     return NotFound();
@@ -105,6 +102,7 @@ namespace Users.WebApi.Controllers
             catch (DbUpdateException ex) when (ex.InnerException is SqlException { Number: 2601 or 2627 })
             {
                 // The primary key ensures that concurrent deliveries count once.
+                logger.Information("Reputation already awarded for PostId {PostId}; returning HTTP 204", owner.PostId);
                 return NoContent();
             }
 
@@ -112,9 +110,10 @@ namespace Users.WebApi.Controllers
                 .ExecuteUpdateAsync(user => user.SetProperty(u => u.ReputationScore, u => (u.ReputationScore ?? 0) + 1),
                     cancellationToken);
             if (updated == 0)
-                return StatusCode(StatusCodes.Status503ServiceUnavailable);
+                return NotFound();
 
             await transaction.CommitAsync(cancellationToken);
+            logger.Information("Reputation increased by 1 for PostId {PostId}; returning HTTP 204", owner.PostId);
             return NoContent();
         }
 

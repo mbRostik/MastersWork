@@ -61,12 +61,12 @@ namespace Users.Infrastructure.Data.Migrations
                 oldClrType: typeof(string),
                 oldType: "nvarchar(max)");
 
-            migrationBuilder.AddColumn<int>(
-                name: "ReputationScore",
-                table: "Users",
-                type: "int",
-                nullable: false,
-                defaultValue: 0);
+            // Older local databases received this column before migration history
+            // was updated. Preserve existing scores when bringing them up to date.
+            migrationBuilder.Sql("""
+                IF COL_LENGTH(N'Users', N'ReputationScore') IS NULL
+                    ALTER TABLE [Users] ADD [ReputationScore] int NOT NULL DEFAULT 0;
+                """);
         }
 
         /// <inheritdoc />

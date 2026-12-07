@@ -1,0 +1,12 @@
+aio-pika
+clickhouse-driver
+fastapi
+httpx
+langgraph
+torch
+transformers
+uvicorn
+cryptography>=46
+scikit-learn==1.9.1
+joblib
+numpy

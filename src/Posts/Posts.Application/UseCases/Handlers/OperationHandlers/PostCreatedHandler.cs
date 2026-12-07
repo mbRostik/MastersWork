@@ -64,21 +64,28 @@ namespace Posts.Application.UseCases.Handlers.Creation
             post.Title ??= string.Empty;
             post.Content ??= string.Empty;
 
-            using var client = httpClientFactory.CreateClient(CategoryClient);
-            using var textContent = JsonContent.Create(new { text = post.Title + ". " + post.Content });
-            var textCategories = await PredictCategories(client, "/predict_category", textContent, cancellationToken);
-
+            var textCategories = Array.Empty<string>();
             var photoCategories = Array.Empty<string>();
-            if (post.Files?.Count > 0)
+            if (request.SkipCategoryPrediction)
             {
-                using var photos = new MultipartFormDataContent();
-                foreach (var file in post.Files)
+                logger.Information("DEMO: skipping optional post categories; Trust System NLP and ZKP remain enabled");
+            }
+            else
+            {
+                using var client = httpClientFactory.CreateClient(CategoryClient);
+                using var textContent = JsonContent.Create(new { text = post.Title + ". " + post.Content });
+                textCategories = await PredictCategories(client, "/predict_category", textContent, cancellationToken);
+                if (post.Files?.Count > 0)
                 {
-                    var image = new ByteArrayContent(file.file);
-                    image.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/jpeg");
-                    photos.Add(image, "files", file.Name);
+                    using var photos = new MultipartFormDataContent();
+                    foreach (var file in post.Files)
+                    {
+                        var image = new ByteArrayContent(file.file);
+                        image.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/jpeg");
+                        photos.Add(image, "files", file.Name);
+                    }
+                    photoCategories = await PredictCategories(client, "/predict_photo_category", photos, cancellationToken);
                 }
-                photoCategories = await PredictCategories(client, "/predict_photo_category", photos, cancellationToken);
             }
 
             await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);

@@ -1,54 +1,32 @@
 import { readFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import { groth16 } from 'snarkjs';
-
 const [, , command, artifactDir] = process.argv;
-
-async function run() {
-  const artifacts = (file) => `${artifactDir}/${file}`;
-  if (command === 'check-prover') {
-    await Promise.all([
-      readFile(artifacts('reputation_js/reputation.wasm')),
-      readFile(artifacts('reputation.zkey')),
-    ]);
-    return true;
-  }
-
-  if (command === 'check-verifier' || command === 'verify') {
-    const key = JSON.parse(await readFile(artifacts('verification_key.json'), 'utf8'));
-    if (key.protocol !== 'groth16' || key.curve !== 'bn128' || key.nPublic !== 2) {
-      throw new Error('Unexpected reputation verification key');
-    }
-    if (command === 'check-verifier') return true;
-    const { public_signals, proof_data } = await readInput();
-    return groth16.verify(key, public_signals, proof_data);
-  }
-
-  if (command === 'prove') {
-    const witness = await readInput();
-    return groth16.fullProve(
-      witness,
-      artifacts('reputation_js/reputation.wasm'),
-      artifacts('reputation.zkey'),
-      undefined,
-      undefined,
-      { singleThread: true },
-    );
-  }
-
-  throw new Error('Unknown reputation ZKP command');
+let key,wasm,zkey;
+async function run(command,payload){
+ if(['check-verifier','verify'].includes(command)){
+  key ??= JSON.parse(await readFile(`${artifactDir}/verification_key.json`,'utf8'));
+  if(key.protocol!=='groth16'||key.curve!=='bn128'||key.nPublic!==3) throw new Error('Expected passport circuit');
+  return command==='check-verifier'||await groth16.verify(key,payload.public_signals,payload.proof_data);
+ }
+ if(['check-prover','prove'].includes(command)){
+  wasm ??= new Uint8Array(await readFile(`${artifactDir}/reputation_js/reputation.wasm`));
+  zkey ??= new Uint8Array(await readFile(`${artifactDir}/reputation.zkey`));
+  return command==='check-prover'||await groth16.fullProve(payload,wasm,zkey,undefined,undefined,{singleThread:true});
+ }
+ throw new Error('Unknown command');
 }
-
-async function readInput() {
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  return JSON.parse(Buffer.concat(chunks));
-}
-
-try {
-  const result = await run();
-  // Wait for stdout before terminating snarkjs's worker threads.
-  process.stdout.write(JSON.stringify(result), () => process.exit(0));
-} catch {
-  // A witness may appear in library errors. Keep it out of service logs.
-  process.stderr.write('Reputation ZKP operation failed\n', () => process.exit(1));
+if(command==='worker'){
+ const lines=createInterface({input:process.stdin,crlfDelay:Infinity});
+ for await(const line of lines){
+  try{const req=JSON.parse(line);const result=await run(req.command,req.payload);
+   process.stdout.write(JSON.stringify({ok:true,result})+'\n');
+  }catch{process.stdout.write(JSON.stringify({ok:false,error:'Groth16 operation failed'})+'\n');}
+ }
+ process.exit(0);
+}else{
+ try{const chunks=[];for await(const chunk of process.stdin)chunks.push(chunk);
+  const raw=Buffer.concat(chunks).toString();const result=await run(command,raw?JSON.parse(raw):null);
+  process.stdout.write(JSON.stringify(result),()=>process.exit(0));
+ }catch{process.stderr.write('Groth16 operation failed\n',()=>process.exit(1));}
 }

@@ -88,15 +88,15 @@ def _analytics_insert(payload):
                 or not 0 <= votes <= count < 2**32 or quorum != (2 * count) // 3 + 1):
             raise ValueError("Invalid consensus outcome")
         return """
-            INSERT INTO post_consensus (commitment, status, positive_votes, validator_count, quorum) VALUES
-        """, (commitment, status, votes, count, quorum)
+            INSERT INTO post_consensus (commitment, status, positive_votes, validator_count, quorum, policy_hash, score_commitment, proof_json) VALUES
+        """, (commitment, status, votes, count, quorum, payload.get("policy_hash", ""), payload.get("score_commitment", ""), payload.get("proof_json", ""))
 
     event_time = datetime.fromisoformat(payload["timestamp"])
     if event_time.tzinfo is None:
         event_time = event_time.replace(tzinfo=timezone.utc)
     score = payload.get("final_score")
     scoring_version = payload.get("scoring_version")
-    if payload.get("action_type", "post") != "post" or scoring_version not in (None, "composite-v1"):
+    if payload.get("action_type", "post") != "post" or scoring_version not in (None, "composite-v1", "P0", "P1"):
         raise ValueError("Unknown analytics event or scoring version")
     return """
         INSERT INTO post_analytics (

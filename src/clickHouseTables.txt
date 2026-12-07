@@ -50,3 +50,7 @@ LEFT JOIN
     FROM post_consensus
     GROUP BY commitment
 ) AS c ON a.commitment = c.commitment;
+
+ALTER TABLE post_consensus ADD COLUMN IF NOT EXISTS policy_hash String DEFAULT '', ADD COLUMN IF NOT EXISTS score_commitment String DEFAULT '';
+
+ALTER TABLE post_consensus ADD COLUMN IF NOT EXISTS proof_json String DEFAULT '';
